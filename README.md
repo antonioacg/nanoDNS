@@ -110,6 +110,9 @@ post.net.playstation.net
 # *.allowed.playstation.net
 ```
 
+An existing `/data/nanodns/nanodns.ini` is kept on upgrade, so if yours still
+lists `gst.prod.dl.playstation.net` under `[exceptions]`, remove that line by hand.
+
 Override masks use shell-style wildcard matching with `*`, `?`, bracket classes
 like `[abc]`, ranges like `[a-z]`, and negated classes like `[!0-9]`, for example:
 
