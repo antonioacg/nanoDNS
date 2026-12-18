@@ -556,6 +556,208 @@ test_rule_and_exception_lookup(void) {
   CHECK(!has_matching_exception(&cfg, "api.playstation.com"));
 }
 
+/* ---- server=gateway route selection (PR #19 + netmask fix) -------------- */
+
+#ifdef HAVE_GATEWAY_PARSER
+/* Append one routing message (header + dst + gateway [+ netmask]) at off; returns the new end. */
+static size_t
+put_route(char *buf, size_t off, int flags, int addrs, uint32_t dst, uint32_t gw,
+          uint32_t mask, int have_mask) {
+  struct rt_msghdr *rtm = (struct rt_msghdr *)(buf + off);
+  struct sockaddr_in *s;
+  size_t p = off + sizeof(*rtm);
+
+  memset(rtm, 0, sizeof(*rtm));
+  rtm->rtm_flags = flags;
+  rtm->rtm_addrs = addrs;
+
+  s = (struct sockaddr_in *)(buf + p);
+  memset(s, 0, sizeof(*s));
+  s->sin_len = sizeof(*s);
+  s->sin_family = AF_INET;
+  s->sin_addr.s_addr = dst;
+  p += SA_SIZE((struct sockaddr *)s);
+
+  s = (struct sockaddr_in *)(buf + p);
+  memset(s, 0, sizeof(*s));
+  s->sin_len = sizeof(*s);
+  s->sin_family = AF_INET;
+  s->sin_addr.s_addr = gw;
+  p += SA_SIZE((struct sockaddr *)s);
+
+  if(have_mask) {
+    s = (struct sockaddr_in *)(buf + p);
+    memset(s, 0, sizeof(*s));
+    s->sin_len = sizeof(*s);
+    s->sin_family = AF_INET;
+    s->sin_addr.s_addr = mask;
+    p += SA_SIZE((struct sockaddr *)s);
+  }
+
+  rtm->rtm_msglen = (unsigned short)(p - off);
+  return p;
+}
+
+static void
+test_default_gateway_selection(void) {
+  char buf[512];
+  struct in_addr gw;
+  size_t n;
+  uint32_t def = inet_addr("192.168.1.1");
+  uint32_t alt = inet_addr("10.0.0.1");
+  uint32_t mask1 = htonl(0x80000000u); /* /1 */
+  int up_gw = RTF_UP | RTF_GATEWAY;
+  int dst_gw = RTA_DST | RTA_GATEWAY;
+
+  /* a real default route 0.0.0.0/0 */
+  n = put_route(buf, 0, up_gw, dst_gw | RTA_NETMASK, INADDR_ANY, def, 0, 1);
+  CHECK(parse_default_gateway(buf, n, &gw) == 0);
+  CHECK(gw.s_addr == def);
+
+  /* default route with no netmask address present is still accepted */
+  n = put_route(buf, 0, up_gw, dst_gw, INADDR_ANY, def, 0, 0);
+  CHECK(parse_default_gateway(buf, n, &gw) == 0);
+  CHECK(gw.s_addr == def);
+
+  /* a 0.0.0.0/1 split-tunnel route BEFORE the default must be skipped */
+  n = put_route(buf, 0, up_gw, dst_gw | RTA_NETMASK, INADDR_ANY, alt, mask1, 1);
+  n = put_route(buf, n, up_gw, dst_gw | RTA_NETMASK, INADDR_ANY, def, 0, 1);
+  CHECK(parse_default_gateway(buf, n, &gw) == 0);
+  CHECK(gw.s_addr == def);
+
+  /* only a /1 route -> no default gateway */
+  n = put_route(buf, 0, up_gw, dst_gw | RTA_NETMASK, INADDR_ANY, alt, mask1, 1);
+  CHECK(parse_default_gateway(buf, n, &gw) == -1);
+
+  /* a non-default destination (10.0.0.0/8) is not the gateway */
+  n = put_route(buf, 0, up_gw, dst_gw | RTA_NETMASK, inet_addr("10.0.0.0"), alt,
+                htonl(0xff000000u), 1);
+  CHECK(parse_default_gateway(buf, n, &gw) == -1);
+
+  /* a DOWN route is skipped */
+  n = put_route(buf, 0, RTF_GATEWAY, dst_gw, INADDR_ANY, def, 0, 0);
+  CHECK(parse_default_gateway(buf, n, &gw) == -1);
+
+  /* empty table */
+  CHECK(parse_default_gateway(buf, 0, &gw) == -1);
+}
+#endif
+
+/* ---- loopback_alias config (PR #17) ------------------------------------ */
+
+static void
+test_loopback_alias_config(void) {
+  app_config_t cfg;
+
+  CHECK(load_config_text("[general]\nloopback_alias=127.0.0.2\n", &cfg) == 0);
+  CHECK(cfg.loopback_alias_enabled);
+  CHECK(cfg.loopback_alias_addr.s_addr == inet_addr("127.0.0.2"));
+
+  CHECK(load_config_text("[general]\nloopback_alias=off\n", &cfg) == 0);
+  CHECK(!cfg.loopback_alias_enabled);
+
+  CHECK(load_config_text("[general]\nloopback_alias=notanip\n", &cfg) == 0);
+  CHECK(!cfg.loopback_alias_enabled);
+  CHECK(has_warning_containing(&cfg, "loopback_alias"));
+}
+
+/* ---- TTL cache (PR #25) ------------------------------------------------ */
+
+/* Build a response to query: QR set, one A answer with the given TTL. */
+static size_t
+build_response(uint8_t *buf, const uint8_t *query, size_t query_len, uint32_t ttl) {
+  size_t p = query_len;
+
+  memcpy(buf, query, query_len);
+  buf[2] |= 0x80; /* QR */
+  write_u16(&buf[6], 1); /* ANCOUNT */
+  buf[p++] = 0xc0;
+  buf[p++] = 0x0c; /* name pointer to the question */
+  write_u16(&buf[p], 1); p += 2; /* type A */
+  write_u16(&buf[p], 1); p += 2; /* class IN */
+  write_u32(&buf[p], ttl); p += 4;
+  write_u16(&buf[p], 4); p += 2; /* rdlength */
+  buf[p++] = 93; buf[p++] = 184; buf[p++] = 216; buf[p++] = 34;
+  return p;
+}
+
+static void
+test_dns_cache(void) {
+  uint8_t query[512], response[512], out[512];
+  size_t qlen, rlen, olen;
+  dns_question_t q;
+  dns_cache_entry_t *entry;
+  uint16_t key_flags;
+  size_t max_udp;
+
+  memset(g_dns_cache, 0, sizeof(g_dns_cache));
+  qlen = build_query(query, 0x1234, "example.com", 1);
+  CHECK(dns_parse_question(query, qlen, &q) == 0);
+  rlen = build_response(response, query, qlen, 300);
+
+  /* a normal positive answer is cacheable for its TTL */
+  CHECK(dns_cache_response_ttl(response, rlen, &q) == 300);
+
+  /* truncated (TC) answers are not cached */
+  response[2] |= 0x02;
+  CHECK(dns_cache_response_ttl(response, rlen, &q) == 0);
+  response[2] &= ~0x02;
+
+  /* SERVFAIL (rcode 2) is not cached; NXDOMAIN (3) is */
+  response[3] = (response[3] & ~0x0f) | 2;
+  CHECK(dns_cache_response_ttl(response, rlen, &q) == 0);
+  response[3] = (response[3] & ~0x0f) | 3;
+  CHECK(dns_cache_response_ttl(response, rlen, &q) == 300);
+  response[3] &= ~0x0f;
+
+  /* store then hit: the client's ID is echoed and the TTL counts down */
+  dns_cache_store(query, qlen, &q, response, rlen);
+  CHECK(dns_cache_request_info(query, qlen, &q, &key_flags, &max_udp) == 0);
+  entry = dns_cache_find(&q, key_flags);
+  CHECK(entry != NULL && entry->used);
+  olen = 0;
+  CHECK(dns_cache_lookup(query, qlen, &q, out, sizeof(out), &olen) == 0);
+  CHECK(olen == rlen);
+  CHECK(out[0] == 0x12 && out[1] == 0x34);
+  CHECK(read_u32(&out[q.question_end + 6]) <= 300);
+
+  /* an expired entry misses and is cleared */
+  entry->expires_at_ms = now_ms() - 1000;
+  CHECK(dns_cache_lookup(query, qlen, &q, out, sizeof(out), &olen) == -1);
+  CHECK(!entry->used);
+
+  /* a different key flag (CD set) is a different cache entry */
+  memset(g_dns_cache, 0, sizeof(g_dns_cache));
+  dns_cache_store(query, qlen, &q, response, rlen);
+  q.flags |= 0x0010; /* CD */
+  CHECK(dns_cache_request_info(query, qlen, &q, &key_flags, &max_udp) == 0);
+  CHECK(dns_cache_find(&q, key_flags) == NULL);
+  q.flags &= ~0x0010;
+
+  /* eviction: fill the cache, then store one more -> the soonest-expiring goes */
+  memset(g_dns_cache, 0, sizeof(g_dns_cache));
+  for(size_t i = 0; i < DNS_CACHE_ENTRIES; ++i) {
+    char name[64];
+    uint8_t qq[512], rr[512];
+    dns_question_t qi;
+    size_t ql, rl;
+
+    snprintf(name, sizeof(name), "host%zu.example.com", i);
+    ql = build_query(qq, 0x2000 + (uint16_t)i, name, 1);
+    CHECK(dns_parse_question(qq, ql, &qi) == 0);
+    rl = build_response(rr, qq, ql, 100 + (uint32_t)i);
+    dns_cache_store(qq, ql, &qi, rr, rl);
+  }
+  /* slot 0 has the shortest TTL (100s); a new name must evict it */
+  qlen = build_query(query, 0x3000, "new.example.com", 1);
+  CHECK(dns_parse_question(query, qlen, &q) == 0);
+  rlen = build_response(response, query, qlen, 500);
+  dns_cache_store(query, qlen, &q, response, rlen);
+  CHECK(dns_cache_request_info(query, qlen, &q, &key_flags, &max_udp) == 0);
+  CHECK(dns_cache_find(&q, key_flags) != NULL);
+  CHECK(strcmp(g_dns_cache[0].qname, "new.example.com") == 0);
+}
+
 int
 main(void) {
   test_domain_mask_match();
@@ -570,6 +772,11 @@ main(void) {
   test_build_override_response();
   test_build_error_and_nodata_response();
   test_rule_and_exception_lookup();
+  test_loopback_alias_config();
+  test_dns_cache();
+#ifdef HAVE_GATEWAY_PARSER
+  test_default_gateway_selection();
+#endif
 
   if(g_failures != 0) {
     fprintf(stderr, "%d of %d checks failed\n", g_failures, g_checks);

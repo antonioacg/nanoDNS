@@ -25,8 +25,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#if !defined(PLATFORM_HOST)
 #include <net/if.h>
 #include <net/route.h>
+#endif
 
 #if defined(PLATFORM_PS4)
 #include <ps4/kernel.h>
@@ -43,6 +45,28 @@
 int kernel_set_ucred_authid(pid_t pid, uint64_t authid);
 #else
 #error "Define PLATFORM_PS4, PLATFORM_PS5 or PLATFORM_HOST"
+#endif
+
+#if defined(PLATFORM_HOST) && (defined(__APPLE__) || defined(__FreeBSD__))
+/* Minimal BSD routing-message layout so parse_default_gateway is unit-testable without a kernel.
+ * Only the fields the parser reads are modeled; the tests build buffers with this same layout. */
+struct rt_msghdr {
+  unsigned short rtm_msglen;
+  unsigned char rtm_version;
+  unsigned char rtm_type;
+  unsigned short rtm_index;
+  int rtm_flags;
+  int rtm_addrs;
+};
+#define RTF_UP 0x1
+#define RTF_GATEWAY 0x2
+#define RTA_DST 0x1
+#define RTA_GATEWAY 0x2
+#define RTA_NETMASK 0x4
+#define SA_SIZE(sa) \
+  ((sa)->sa_len ? (int)(((sa)->sa_len + sizeof(long) - 1) / sizeof(long) * sizeof(long)) \
+                : (int)sizeof(long))
+#define HAVE_GATEWAY_PARSER 1
 #endif
 
 #define APP_NAME "NanoDNS"
@@ -1821,32 +1845,12 @@ open_upstream_socket(const upstream_t *upstream) {
   return fd;
 }
 
-/* The IPv4 default gateway from the kernel's routing table, or -1 when there is none. */
+#if !defined(PLATFORM_HOST) || defined(HAVE_GATEWAY_PARSER)
+/* Select the IPv4 default gateway from a NET_RT_DUMP buffer: 0 and *gateway set, or -1.
+ * Pure (no kernel call) so the host unit tests can feed it synthetic routing tables. */
 static int
-find_default_gateway(struct in_addr *gateway) {
-#if defined(PLATFORM_HOST)
-  (void)gateway;
-  return -1; /* the host unit tests don't exercise kernel routing */
-#else
-  int mib[6] = {CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_DUMP, 0};
-  size_t len = 0;
-  char *buf;
-  int found = -1;
-
-  if(sysctl(mib, 6, NULL, &len, NULL, 0) != 0 || len == 0) {
-    return -1;
-  }
-  len += len / 2; /* the table may grow between the two calls */
-  buf = malloc(len);
-  if(buf == NULL) {
-    return -1;
-  }
-  if(sysctl(mib, 6, buf, &len, NULL, 0) != 0) {
-    free(buf);
-    return -1;
-  }
-
-  for(char *next = buf; next + sizeof(struct rt_msghdr) <= buf + len;) {
+parse_default_gateway(const char *buf, size_t len, struct in_addr *gateway) {
+  for(const char *next = buf; next + sizeof(struct rt_msghdr) <= buf + len;) {
     const struct rt_msghdr *rtm = (const struct rt_msghdr *)next;
     const struct sockaddr *dst = (const struct sockaddr *)(rtm + 1);
     const struct sockaddr *gw;
@@ -1879,10 +1883,37 @@ find_default_gateway(struct in_addr *gateway) {
       }
     }
     *gateway = ((const struct sockaddr_in *)gw)->sin_addr;
-    found = 0;
-    break;
+    return 0;
   }
+  return -1;
+}
+#endif
 
+/* The IPv4 default gateway from the kernel's routing table, or -1 when there is none. */
+static int
+find_default_gateway(struct in_addr *gateway) {
+#if defined(PLATFORM_HOST)
+  (void)gateway;
+  return -1; /* no kernel routing table here; parse_default_gateway is tested directly */
+#else
+  int mib[6] = {CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_DUMP, 0};
+  size_t len = 0;
+  char *buf;
+  int found;
+
+  if(sysctl(mib, 6, NULL, &len, NULL, 0) != 0 || len == 0) {
+    return -1;
+  }
+  len += len / 2; /* the table may grow between the two calls */
+  buf = malloc(len);
+  if(buf == NULL) {
+    return -1;
+  }
+  if(sysctl(mib, 6, buf, &len, NULL, 0) != 0) {
+    free(buf);
+    return -1;
+  }
+  found = parse_default_gateway(buf, len, gateway);
   free(buf);
   return found;
 #endif
