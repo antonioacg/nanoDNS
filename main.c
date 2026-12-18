@@ -1824,6 +1824,10 @@ open_upstream_socket(const upstream_t *upstream) {
 /* The IPv4 default gateway from the kernel's routing table, or -1 when there is none. */
 static int
 find_default_gateway(struct in_addr *gateway) {
+#if defined(PLATFORM_HOST)
+  (void)gateway;
+  return -1; /* the host unit tests don't exercise kernel routing */
+#else
   int mib[6] = {CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_DUMP, 0};
   size_t len = 0;
   char *buf;
@@ -1881,6 +1885,7 @@ find_default_gateway(struct in_addr *gateway) {
 
   free(buf);
   return found;
+#endif
 }
 
 /* The address to query for an upstream: fixed, or for server=gateway the default gateway at
